@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#10b981">
+  <meta name="description" content="Krikbuzz-Live — Real-time cricket scoring, WebSocket replay, predictions, moderated fan chat, voice AI Q&amp;A, offline scorecards, and wicket push notifications.">
+  <title>Krikbuzz-Live — Live Cricket Scores &amp; AI Insights</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <a href="#mainContent" class="skip-link">Skip to live scoreboard</a>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <img src="/icon.svg" alt="Krikbuzz logo" class="brand-icon" width="32" height="32">
+        <div class="brand-text">
+          <span class="brand-name">Krikbuzz<span class="brand-accent">Live</span></span>
+          <span class="brand-tag">Broadcast Score Center</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="connBadge" class="conn-badge conn-connecting" title="Real-time WebSocket status">
+          <span class="dot"></span>
+          <span id="connLabel">Connecting</span>
+        </span>
+        <button id="alertsToggleBtn" class="btn btn-ghost btn-sm" type="button" title="Toggle wicket push notifications">Wicket Alerts</button>
+        <button id="themeToggle" class="btn btn-ghost btn-sm" type="button" title="Toggle light/dark theme">Light</button>
+        <button id="installBtn" class="btn btn-ghost btn-sm hidden" type="button">Install</button>
+        <button id="authOpenBtn" class="btn btn-outline btn-sm" type="button">Sign In</button>
+        <span id="userBadge" class="user-badge hidden">
+          <span id="userBadgeText"></span>
+          <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button">Log out</button>
+        </span>
+        <button id="newMatchBtn" class="btn btn-primary btn-sm" type="button">+ Match</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="mainContent" class="container main-content" tabindex="-1">
+    <div id="offlineBanner" class="offline-banner hidden">
+      Offline mode — displaying your last cached scorecard and match stats.
+    </div>
+
+    <!-- Match Strip Carousel -->
+    <section class="match-strip-section" aria-label="Matches">
+      <div id="matchStrip" class="match-strip" aria-live="polite">
+        <div class="strip-card skeleton-shimmer" aria-hidden="true"></div>
+        <div class="strip-card skeleton-shimmer" aria-hidden="true"></div>
+        <div class="strip-card skeleton-shimmer" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <!-- Active Match Hero Card -->
+    <section id="heroCard" class="hero-card">
+      <div class="hero-meta">
+        <div class="hero-badges">
+          <span id="matchStatusBadge" class="status-badge">LIVE</span>
+          <span id="matchFormatBadge" class="chip">T20</span>
+          <span id="matchSeqBadge" class="chip">Seq #0</span>
+        </div>
+        <span id="matchVenue" class="hero-venue"></span>
+      </div>
+
+      <h1 id="matchTitle" class="hero-title">Select a match</h1>
+      <p id="matchSeries" class="hero-series"></p>
+
+      <div id="scoreGrid" class="score-grid"></div>
+
+      <div id="matchEquation" class="equation-bar hidden"></div>
+
+      <!-- Win Probability Bar -->
+      <div id="winProbWrap" class="winprob-wrap">
+        <div class="winprob-labels">
+          <span id="wpTeamALabel">Team A 50%</span>
+          <span id="wpCenterLabel" class="wp-center">Win Probability</span>
+          <span id="wpTeamBLabel">50% Team B</span>
+        </div>
+        <div class="winprob-track">
+          <div id="wpTeamABar" class="winprob-fill-a" style="width: 50%"></div>
+          <div id="wpTeamBBar" class="winprob-fill-b" style="width: 50%"></div>
+        </div>
+      </div>
+
+      <!-- Recent Ball Ticker -->
+      <div class="ticker-row">
+        <span class="ticker-label">Recent Balls</span>
+        <div id="ballTicker" class="ball-ticker"></div>
+      </div>
+    </section>
+
+    <!-- Tabs Navigation -->
+    <nav class="tabs-bar" role="tablist" aria-label="Match views">
+      <button class="tab-btn active" data-tab="live" role="tab" aria-selected="true" type="button">Live</button>
+      <button class="tab-btn" data-tab="scorecard" role="tab" aria-selected="false" type="button">Scorecard</button>
+      <button class="tab-btn" data-tab="predict" role="tab" aria-selected="false" type="button">Predict &amp; Leaderboard</button>
+      <button class="tab-btn" data-tab="chat" role="tab" aria-selected="false" type="button">Fan Chat</button>
+      <button class="tab-btn" data-tab="charts" role="tab" aria-selected="false" type="button">Charts</button>
+      <button class="tab-btn" data-tab="ai" role="tab" aria-selected="false" type="button">Ask AI</button>
+      <button class="tab-btn" data-tab="scorer" role="tab" aria-selected="false" type="button">Admin Scorer</button>
+    </nav>
+
+    <!-- Live Tab -->
+    <section id="tab-live" class="tab-panel active">
+      <div class="grid-2">
+        <div class="card">
+          <h2 class="card-title">On The Crease</h2>
+          <div id="creasePanel"></div>
+        </div>
+        <div class="card">
+          <h2 class="card-title">Current Bowler &amp; Partnership</h2>
+          <div id="bowlerPanel"></div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-head">
+          <h2 class="card-title">Ball-by-Ball Commentary</h2>
+          <div class="sim-controls">
+            <button id="quickSim1" class="btn btn-outline btn-sm" type="button">Sim 1 Ball (Admin)</button>
+            <button id="quickSim6" class="btn btn-outline btn-sm" type="button">Sim Over (Admin)</button>
+          </div>
+        </div>
+        <div id="commentaryFeed" class="commentary-feed"></div>
+      </div>
+    </section>
+
+    <!-- Scorecard Tab (Offline Cached) -->
+    <section id="tab-scorecard" class="tab-panel hidden">
+      <div id="scorecardCacheMeta" class="scorer-note"></div>
+      <div id="scorecardContainer"></div>
+    </section>
+
+    <!-- Predictions & Leaderboard Tab -->
+    <section id="tab-predict" class="tab-panel hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Upcoming-Over Prediction</h2>
+            <span id="predOverBadge" class="chip">Over —</span>
+          </div>
+          <p class="hero-series">Predict runs scored in the upcoming over. <strong>10 pts</strong> exact • <strong>3 pts</strong> adjacent bucket • <strong>0 pts</strong> miss.</p>
+
+          <div id="predLockNote" class="scorer-note"></div>
+
+          <div class="pred-buckets">
+            <button class="bucket-btn" data-bucket="0-5" type="button">
+              <strong>0–5 runs</strong>
+              <span id="dist-0-5">0 picks</span>
+            </button>
+            <button class="bucket-btn" data-bucket="6-10" type="button">
+              <strong>6–10 runs</strong>
+              <span id="dist-6-10">0 picks</span>
+            </button>
+            <button class="bucket-btn" data-bucket="11+" type="button">
+              <strong>11+ runs</strong>
+              <span id="dist-11+">0 picks</span>
+            </button>
+          </div>
+
+          <h3 class="sub-title mt-16">My Recent Predictions</h3>
+          <div id="myPredictionsList" class="ai-answers"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Real-Time Leaderboard</h2>
+            <span class="chip chip-ai">Live Updates</span>
+          </div>
+          <div id="leaderboardPodium" class="podium-grid" aria-label="Top three leaders"></div>
+          <div id="leaderboardTableWrap" class="table-scroll mt-12"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Fan Chat Tab -->
+    <section id="tab-chat" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Real-Time Fan Chat</h2>
+          <span class="chip">5 msgs / 10s • AI Moderated</span>
+        </div>
+        <div id="chatMessages" class="chat-messages"></div>
+        <form id="chatForm" class="ai-form mt-12">
+          <input id="chatInput" type="text" class="input" maxlength="400" placeholder="Sign in to cheer or discuss the match...">
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
+        <div id="chatFeedback" class="chat-feedback hidden"></div>
+      </div>
+    </section>
+
+    <!-- Charts Tab -->
+    <section id="tab-charts" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Manhattan — Runs Per Over</h2>
+          <div id="chartInningsToggle" class="pill-group"></div>
+        </div>
+        <div id="manhattanChart" class="chart-box"></div>
+      </div>
+
+      <div class="card mt-16">
+        <h2 class="card-title">Worm — Cumulative Run Progression</h2>
+        <div id="wormChart" class="chart-box"></div>
+      </div>
+    </section>
+
+    <!-- AI & Voice Ask Tab -->
+    <section id="tab-ai" class="tab-panel hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">AI Tactical Breakdown &amp; Highlights</h2>
+            <span id="aiProviderBadge" class="chip chip-ai">Local AI</span>
+          </div>
+          <div id="aiInsightPanel"></div>
+          <h3 class="sub-title mt-16">3 Innings Highlights</h3>
+          <div id="aiHighlightsPanel" class="highlights-grid"></div>
+          <button id="refreshInsightBtn" class="btn btn-outline btn-sm mt-12" type="button">Refresh Analysis &amp; Highlights</button>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Grounded Ask the Match</h2>
+            <label class="inline-label">
+              <input id="speakToggle" type="checkbox" checked>
+              Speak answer
+            </label>
+          </div>
+          <div class="quick-questions">
+            <button class="chip chip-btn" data-q="Who is winning right now?" type="button">Win odds?</button>
+            <button class="chip chip-btn" data-q="Who is the top scorer?" type="button">Top scorer?</button>
+            <button class="chip chip-btn" data-q="Who is the best bowler?" type="button">Best bowler?</button>
+            <button class="chip chip-btn" data-q="What is the required run rate?" type="button">Chase equation?</button>
+            <button class="chip chip-btn" data-q="How many extras?" type="button">Extras?</button>
+          </div>
+          <form id="aiAskForm" class="ai-form mt-12">
+            <input id="aiQuestionInput" type="text" class="input" placeholder="Ask using stored match stats..." required>
+            <button id="voiceAskBtn" class="btn btn-outline" type="button" title="Ask using your microphone">Mic</button>
+            <button class="btn btn-primary" type="submit">Ask</button>
+          </form>
+          <div id="voiceStatus" class="hero-series hidden"></div>
+          <div id="aiAnswersList" class="ai-answers mt-12"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Admin Scorer Tab -->
+    <section id="tab-scorer" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Admin Scorer &amp; Simulation Console</h2>
+          <div class="scorer-header-actions">
+            <span id="adminRoleBadge" class="chip">Requires Admin JWT</span>
+          </div>
+        </div>
+
+        <div id="scorerStatusNote" class="scorer-note"></div>
+
+        <div class="scorer-grid">
+          <div class="scorer-block">
+            <h3 class="sub-title">Record Runs</h3>
+            <div class="run-pad">
+              <button class="pad-btn" data-run="0" type="button">0</button>
+              <button class="pad-btn" data-run="1" type="button">1</button>
+              <button class="pad-btn" data-run="2" type="button">2</button>
+              <button class="pad-btn" data-run="3" type="button">3</button>
+              <button class="pad-btn pad-four" data-run="4" type="button">4</button>
+              <button class="pad-btn pad-six" data-run="6" type="button">6</button>
+            </div>
+          </div>
+
+          <div class="scorer-block">
+            <h3 class="sub-title">Delivery Type &amp; Extras</h3>
+            <div class="extra-row">
+              <label class="radio-pill"><input type="radio" name="extraType" value="" checked> Legal</label>
+              <label class="radio-pill"><input type="radio" name="extraType" value="wide"> Wide</label>
+              <label class="radio-pill"><input type="radio" name="extraType" value="noBall"> No Ball</label>
+              <label class="radio-pill"><input type="radio" name="extraType" value="bye"> Bye</label>
+              <label class="radio-pill"><input type="radio" name="extraType" value="legBye"> Leg Bye</label>
+            </div>
+
+            <h3 class="sub-title mt-12">Wicket</h3>
+            <div class="wicket-controls">
+              <select id="wicketTypeSelect" class="input input-sm">
+                <option value="caught">Caught</option>
+                <option value="bowled">Bowled</option>
+                <option value="lbw">LBW</option>
+                <option value="run_out">Run Out</option>
+                <option value="stumped">Stumped</option>
+                <option value="hit_wicket">Hit Wicket</option>
+              </select>
+              <input id="fielderInput" type="text" class="input input-sm" placeholder="Fielder (optional)">
+              <button id="recordWicketBtn" class="btn btn-danger" type="button">OUT (W)</button>
+            </div>
+          </div>
+
+          <div class="scorer-block">
+            <h3 class="sub-title">Active Players Override</h3>
+            <div class="field-grid">
+              <label class="field-label">Next Bowler
+                <select id="nextBowlerSelect" class="input input-sm"></select>
+              </label>
+              <label class="field-label">Next Batter (on W)
+                <select id="nextBatterSelect" class="input input-sm"></select>
+              </label>
+            </div>
+
+            <h3 class="sub-title mt-12">Match &amp; Auto-Sim Controls</h3>
+            <div class="control-actions">
+              <button id="swapStrikeBtn" class="btn btn-outline btn-sm" type="button">Swap Strike</button>
+              <button id="undoBallBtn" class="btn btn-outline btn-sm" type="button">Undo Last Ball</button>
+              <button id="newInningsBtn" class="btn btn-outline btn-sm" type="button">Start Next Innings</button>
+              <button id="autoSimToggleBtn" class="btn btn-primary btn-sm" type="button">Server 2s Sim: Toggle</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Auth Modal (JWT Signup / Login) -->
+  <div id="authModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="authHeading">
+    <div class="modal-backdrop" data-close-auth="true"></div>
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="authHeading" class="card-title">Sign In to Krikbuzz-Live</h2>
+        <button id="closeAuthBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <div class="pill-group mt-12">
+        <button id="authTabLogin" class="btn btn-sm btn-primary" type="button">Login</button>
+        <button id="authTabSignup" class="btn btn-sm btn-outline" type="button">Sign Up</button>
+      </div>
+
+      <form id="loginForm" class="modal-form mt-12">
+        <label class="field-label">Email
+          <input name="email" type="email" class="input" placeholder="you@example.com" required>
+        </label>
+        <label class="field-label">Password
+          <input name="password" type="password" class="input" placeholder="Password" required>
+        </label>
+        <button class="btn btn-primary" type="submit">Log In</button>
+      </form>
+
+      <form id="signupForm" class="modal-form mt-12 hidden">
+        <label class="field-label">Name
+          <input name="name" class="input" minlength="2" placeholder="Virat Fan" required>
+        </label>
+        <label class="field-label">Email
+          <input name="email" type="email" class="input" placeholder="fan@example.com" required>
+        </label>
+        <label class="field-label">Password
+          <input name="password" type="password" class="input" minlength="6" placeholder="Min 6 characters" required>
+        </label>
+        <p class="hero-series">Public signup creates a <strong>fan</strong> account.</p>
+        <button class="btn btn-primary" type="submit">Create Fan Account</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Create Match Modal -->
+  <div id="newMatchModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="newMatchHeading">
+    <div class="modal-backdrop" data-close-modal="true"></div>
+    <div class="modal-card">
+      <div class="card-head">
+        <h2 id="newMatchHeading" class="card-title">Create New Match (Admin)</h2>
+        <button id="closeModalBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <form id="newMatchForm" class="modal-form">
+        <label class="field-label">Match Title
+          <input name="title" class="input" placeholder="e.g. India vs England — 1st T20I" required>
+        </label>
+        <div class="field-grid">
+          <label class="field-label">Format
+            <select name="format" class="input">
+              <option value="T20">T20 (20 overs)</option>
+              <option value="T10">T10 (10 overs)</option>
+              <option value="ODI">ODI (50 overs)</option>
+              <option value="TEST">Test</option>
+            </select>
+          </label>
+          <label class="field-label">Overs / Innings
+            <input name="oversPerInnings" type="number" min="1" max="90" value="20" class="input">
+          </label>
+        </div>
+        <label class="field-label">Venue
+          <input name="venue" class="input" placeholder="Wankhede Stadium, Mumbai">
+        </label>
+        <div class="field-grid">
+          <label class="field-label">Team A Name
+            <input name="teamAName" class="input" placeholder="India" required>
+          </label>
+          <label class="field-label">Team A Short
+            <input name="teamAShort" class="input" maxlength="4" placeholder="IND">
+          </label>
+        </div>
+        <div class="field-grid">
+          <label class="field-label">Team B Name
+            <input name="teamBName" class="input" placeholder="England" required>
+          </label>
+          <label class="field-label">Team B Short
+            <input name="teamBShort" class="input" maxlength="4" placeholder="ENG">
+          </label>
+        </div>
+        <div class="field-grid">
+          <label class="field-label">Toss Winner
+            <select name="tossWinner" class="input">
+              <option value="teamA">Team A</option>
+              <option value="teamB">Team B</option>
+            </select>
+          </label>
+          <label class="field-label">Decision
+            <select name="tossDecision" class="input">
+              <option value="bat">Bat First</option>
+              <option value="bowl">Bowl First</option>
+            </select>
+          </label>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" data-close-modal="true">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create &amp; Start</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+    <button class="mbn-btn active" data-tab="live" type="button">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>
+      <span>Live</span>
+    </button>
+    <button class="mbn-btn" data-tab="scorecard" type="button">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><line x1="8" y1="8" x2="16" y2="8"/><line x1="8" y1="12" x2="16" y2="12"/><line x1="8" y1="16" x2="13" y2="16"/></svg>
+      <span>Score</span>
+    </button>
+    <button class="mbn-btn" data-tab="predict" type="button">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z"/></svg>
+      <span>Predict</span>
+    </button>
+    <button class="mbn-btn" data-tab="chat" type="button">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <span>Chat</span>
+    </button>
+    <button class="mbn-btn" data-tab="ai" type="button">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+      <span>Ask AI</span>
+    </button>
+  </nav>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
