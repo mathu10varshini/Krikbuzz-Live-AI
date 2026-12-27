@@ -206,8 +206,10 @@ function createAppServer(options = {}) {
       const completedOverNum = Math.ceil(innings.legalBalls / 6);
       const overEntry = innings.overRuns.find((o) => o.over === completedOverNum);
       if (overEntry) {
+        const matchCycle = cricket.getMatchCycle(match);
         scoredPredictions = db.scoreOverPredictions(
           match.id,
+          matchCycle,
           innings.number,
           completedOverNum,
           overEntry.runs
@@ -215,6 +217,7 @@ function createAppServer(options = {}) {
         if (scoredPredictions.length > 0) {
           hub.broadcastToMatch(match.id, 'prediction_scored', {
             matchId: match.id,
+            matchCycle,
             inningsNumber: innings.number,
             overNumber: completedOverNum,
             actualRuns: overEntry.runs,

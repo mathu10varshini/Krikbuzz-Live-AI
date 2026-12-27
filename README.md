@@ -24,7 +24,7 @@ The live application is deployed on:
 - **Authentication & Roles (`fan` / `admin`)**: HS256 JWT + salted `scrypt` password hashing. Public signup always assigns `role: "fan"`. Admins are provisioned strictly through environment variables (no hardcoded default password).
 - **Continuous `"demo"` Match Simulator**: Runs every **2 seconds** in production, persists monotonic delivery sequence numbers (`seq_counters`), automatically advances innings, and cycles to a fresh demo match after completion.
 - **Replayable WebSockets (`/ws?matchId=demo&since=<seq>`)**: Emits `{"type":"ball","seq":<int>,...}` for both live and replayed deliveries with per-client `seq` deduplication and concurrent live-event buffering during replay.
-- **Upcoming-Over Predictions & Leaderboard**: Predict `"0-5"`, `"6-10"`, or `"11+"` runs before an over begins. Overs lock once the first ball is bowled (`HTTP 409`). Completed overs score `10` (exact), `3` (adjacent), or `0` (opposite) and update the live leaderboard and top-three podium.
+- **Upcoming-Over Predictions & Leaderboard**: Predict `"0-5"`, `"6-10"`, or `"11+"` runs before an over begins. Overs lock immediately on their first delivery — including wides and no-balls (`HTTP 409`) — and `nextOpenOver` advances accordingly (ignoring non-delivery events like `swap_strike`). Duplicate picks within the same match cycle return `HTTP 409`; new `"demo"` cycles use an authoritative `match_cycle` key (`UNIQUE(match_id, match_cycle, innings_number, over_number, user_id)`) so historical records and leaderboard points remain intact. Completed overs score `10` (exact), `3` (adjacent), or `0` (opposite) once only.
 - **Moderated Fan Chat**: Persisted match chat rate-limited to **5 messages per 10 seconds per user** (`HTTP 429`), with Gemini/local abuse moderation returning **`HTTP 422`** on flagged messages.
 - **Quota-Aware Gemini AI**:
   - Instant factual local commentary on every delivery (`commentaryFallbackUsed: true`), upgraded asynchronously in **batches of up to 12 deliveries per Gemini call** (`AI_COMMENTARY_BATCH_SIZE=12`) when quota and active spectators permit.
@@ -138,11 +138,12 @@ Copy `.env.example` to `.env` (never commit `.env` or real credentials):
 
 ---
 
-## Known Limitations & Audit Notes
+## Known Limitations
 
 1. **Free-tier AI quota ceiling**: At 1 ball every 2 seconds (`43,200` deliveries/day), free-tier Gemini limits (`15 RPM / 500 RPD` per Flash-Lite model) cannot supply LLM commentary for every ball 24/7 with continuous viewers. Spectator-aware pausing, `12`-ball batching, caching, and priority reserves extend quota significantly while falling back honestly to factual local commentary when exhausted.
-2. **Audit item — `getNextPredictableOver` on first-ball wide/no-ball**: `isOverLocked()` properly locks an over (including Over 1) on a first-delivery wide or no-ball, but `getNextPredictableOver()` in `cricket.js` checks only `legalBalls`, so it can briefly advertise a locked over until the first legal ball is bowled.
-3. **Audit item — Prediction uniqueness across `"demo"` cycles**: The `predictions` table enforces `UNIQUE(match_id, innings_number, over_number, user_id)` without a `cycle` column, so predictions from earlier `"demo"` match cycles collide after `match_reset`.
-4. **Interactive browser verification**: Desktop/mobile live browser checks for microphone capture (Voice Ask) and OS Web Push popups require a real browser session with user permissions.
+2. **Legacy pre-migration prediction rows**: Historical rows created before the `match_cycle` migration are conservatively assigned `match_cycle = 0` so they are preserved verbatim without colliding with active cycles (`>= 1`) or being accidentally re-scored.
+3. **Interactive browser verification**: Desktop/mobile live browser checks for microphone capture (Voice Ask) and OS Web Push popups require a real browser session with user permissions.
+
+*(Note: Both previously reported prediction bugs — `getNextPredictableOver` on opening wides/no-balls and `match_cycle` collisions across demo resets — are now fixed and covered by regression tests in `test.js`.)*
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for diagrams, database schema, WebSocket replay details, quota design, and future horizontal scaling architecture.

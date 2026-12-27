@@ -566,21 +566,30 @@ function createApiHandler({
           return true;
         }
         const inn = match.innings[match.currentInnings];
+        const matchCycle = cricket.getMatchCycle(match);
         const nextOpenOver = cricket.getNextPredictableOver(match);
+        const isNextOverLocked =
+          nextOpenOver === null || cricket.isOverLocked(match, nextOpenOver);
         const user = extractAuthUser(req);
-        const allForMatch = db.getPredictions(matchId, { inningsNumber: inn ? inn.number : 1 });
+        const currentCyclePreds = db.getPredictions(matchId, {
+          matchCycle,
+          inningsNumber: inn ? inn.number : 1
+        });
+        const allUserPreds = user ? db.getPredictions(matchId, { userId: user.id }) : [];
         sendJson(res, 200, {
           matchId,
+          matchCycle,
           inningsNumber: inn ? inn.number : 1,
           nextOpenOver,
-          isNextOverLocked: cricket.isOverLocked(match, nextOpenOver),
+          isNextOverLocked,
           buckets: cricket.PREDICTION_BUCKETS,
           scoring: { exact: 10, adjacent: 3, miss: 0 },
-          distribution: inn
-            ? db.getPredictionDistribution(matchId, inn.number, nextOpenOver)
-            : { '0-5': 0, '6-10': 0, '11+': 0, total: 0 },
-          myPredictions: user ? allForMatch.filter((p) => p.userId === user.id) : [],
-          recentScored: allForMatch.filter((p) => p.status === 'scored').slice(0, 20)
+          distribution:
+            inn && nextOpenOver !== null
+              ? db.getPredictionDistribution(matchId, matchCycle, inn.number, nextOpenOver)
+              : { '0-5': 0, '6-10': 0, '11+': 0, total: 0 },
+          myPredictions: allUserPreds,
+          recentScored: currentCyclePreds.filter((p) => p.status === 'scored').slice(0, 20)
         });
         return true;
       }
@@ -594,7 +603,7 @@ function createApiHandler({
           return true;
         }
         const inn = match.innings[match.currentInnings];
-        if (!inn || match.status === 'completed') {
+        if (!inn || match.status === 'completed' || match.status === 'innings_break' || inn.isCompleted) {
           sendJson(res, 409, { error: 'Match is not accepting predictions right now' });
           return true;
         }
@@ -608,6 +617,7 @@ function createApiHandler({
           return true;
         }
 
+        const matchCycle = cricket.getMatchCycle(match);
         const inningsNumber =
           body.innings !== undefined && body.innings !== null
             ? Number(body.innings)
@@ -615,41 +625,50 @@ function createApiHandler({
               ? Number(body.inningsNumber)
               : inn.number;
 
+        const nextOpenOver = cricket.getNextPredictableOver(match);
         const overNumber =
           body.over !== undefined && body.over !== null
             ? Number(body.over)
             : body.overNumber !== undefined && body.overNumber !== null
               ? Number(body.overNumber)
-              : cricket.getNextPredictableOver(match);
+              : nextOpenOver;
 
         const targetInningsObj = match.innings.find((x) => x.number === inningsNumber);
         const locked =
+          !Number.isInteger(inningsNumber) ||
           inningsNumber < inn.number ||
           (targetInningsObj && targetInningsObj.isCompleted) ||
-          (inningsNumber === inn.number && cricket.isOverLocked(match, overNumber)) ||
           !Number.isInteger(overNumber) ||
           overNumber < 1 ||
-          overNumber > match.oversPerInnings;
+          overNumber > match.oversPerInnings ||
+          (inningsNumber === inn.number && cricket.isOverLocked(match, overNumber));
 
         if (locked) {
           sendJson(res, 409, {
             error: `Predictions for innings ${inningsNumber}, over ${overNumber} are locked`,
-            nextOpenOver: cricket.getNextPredictableOver(match)
+            nextOpenOver
           });
           return true;
         }
 
-        const prediction = db.upsertPrediction({
+        const prediction = db.createPrediction({
           matchId,
+          matchCycle,
           inningsNumber,
           overNumber,
           userId: user.id,
           username: user.username,
           bucket
         });
-        const distribution = db.getPredictionDistribution(matchId, inningsNumber, overNumber);
+        const distribution = db.getPredictionDistribution(
+          matchId,
+          matchCycle,
+          inningsNumber,
+          overNumber
+        );
         hub.broadcastToMatch(matchId, 'prediction_update', {
           matchId,
+          matchCycle,
           inningsNumber,
           overNumber,
           distribution

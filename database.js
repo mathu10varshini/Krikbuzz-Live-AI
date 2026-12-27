@@ -303,6 +303,7 @@ class MatchDatabase {
         CREATE TABLE IF NOT EXISTS predictions (
           id TEXT PRIMARY KEY,
           match_id TEXT NOT NULL,
+          match_cycle INTEGER NOT NULL DEFAULT 1,
           innings_number INTEGER NOT NULL,
           over_number INTEGER NOT NULL,
           user_id TEXT NOT NULL,
@@ -314,9 +315,8 @@ class MatchDatabase {
           points INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL,
           scored_at TEXT,
-          UNIQUE(match_id, innings_number, over_number, user_id)
+          UNIQUE(match_id, match_cycle, innings_number, over_number, user_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_predictions_lookup ON predictions(match_id, innings_number, over_number, status);
 
         CREATE TABLE IF NOT EXISTS leaderboard (
           match_id TEXT NOT NULL,
@@ -369,6 +369,7 @@ class MatchDatabase {
         );
       `);
       this.ensureMatchColumns();
+      this.migratePredictionsTable();
     } else if (fs.existsSync(this.jsonPath)) {
       this.loadJsonFallback();
     }
@@ -447,6 +448,80 @@ class MatchDatabase {
     }
   }
 
+  /**
+   * Idempotent, transactional SQLite migration adding `match_cycle` to `predictions`
+   * and rebuilding the table to replace the obsolete UNIQUE constraint with:
+   *   UNIQUE(match_id, match_cycle, innings_number, over_number, user_id)
+   *
+   * Historical pre-migration rows whose exact cycle is unknown are assigned
+   * `match_cycle = 0` conservatively so they are preserved verbatim, never collide
+   * with active cycles (>= 1), and can never be re-scored accidentally.
+   */
+  migratePredictionsTable() {
+    if (!this.useSqlite) return;
+
+    const tableInfo = this.db.prepare('PRAGMA table_info(predictions)').all();
+    const hasMatchCycle = tableInfo.some((c) => c.name === 'match_cycle');
+    const ddlRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'predictions'")
+      .get();
+    const ddl = String(ddlRow?.sql || '').replace(/\s+/g, ' ');
+    const hasNewUnique = /UNIQUE\s*\(\s*match_id\s*,\s*match_cycle\s*,\s*innings_number\s*,\s*over_number\s*,\s*user_id\s*\)/i.test(ddl);
+
+    if (hasMatchCycle && hasNewUnique) {
+      this.db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_predictions_lookup ON predictions(match_id, match_cycle, innings_number, over_number, status)'
+      );
+      return;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DROP TABLE IF EXISTS predictions_new');
+      this.db.exec(`
+        CREATE TABLE predictions_new (
+          id TEXT PRIMARY KEY,
+          match_id TEXT NOT NULL,
+          match_cycle INTEGER NOT NULL DEFAULT 1,
+          innings_number INTEGER NOT NULL,
+          over_number INTEGER NOT NULL,
+          user_id TEXT NOT NULL,
+          username TEXT NOT NULL,
+          bucket TEXT NOT NULL CHECK(bucket IN ('0-5', '6-10', '11+')),
+          status TEXT NOT NULL DEFAULT 'pending',
+          actual_runs INTEGER,
+          actual_bucket TEXT,
+          points INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          scored_at TEXT,
+          UNIQUE(match_id, match_cycle, innings_number, over_number, user_id)
+        )
+      `);
+
+      const copyCycleExpr = hasMatchCycle ? 'COALESCE(match_cycle, 0)' : '0';
+      this.db.exec(`
+        INSERT INTO predictions_new (
+          id, match_id, match_cycle, innings_number, over_number, user_id, username,
+          bucket, status, actual_runs, actual_bucket, points, created_at, scored_at
+        )
+        SELECT
+          id, match_id, ${copyCycleExpr}, innings_number, over_number, user_id, username,
+          bucket, status, actual_runs, actual_bucket, points, created_at, scored_at
+        FROM predictions
+      `);
+
+      this.db.exec('DROP TABLE predictions');
+      this.db.exec('ALTER TABLE predictions_new RENAME TO predictions');
+      this.db.exec(
+        'CREATE INDEX IF NOT EXISTS idx_predictions_lookup ON predictions(match_id, match_cycle, innings_number, over_number, status)'
+      );
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   loadJsonFallback() {
     try {
       const raw = JSON.parse(fs.readFileSync(this.jsonPath, 'utf8'));
@@ -454,7 +529,11 @@ class MatchDatabase {
       for (const [k, v] of Object.entries(raw.seqCounters || {})) this.mem.seqCounters.set(k, v);
       this.mem.deliveries = raw.deliveries || [];
       for (const u of raw.users || []) this.mem.users.set(u.id, u);
-      for (const p of raw.predictions || []) this.mem.predictions.set(p.id, p);
+      // Conservative migration for JSON fallback: unknown legacy cycle -> 0
+      for (const p of raw.predictions || []) {
+        const cycle = Number.isInteger(Number(p.match_cycle)) ? Number(p.match_cycle) : 0;
+        this.mem.predictions.set(p.id, { ...p, match_cycle: cycle });
+      }
       for (const l of raw.leaderboard || []) this.mem.leaderboard.set(`${l.match_id}:${l.user_id}`, l);
       this.mem.chat = raw.chat || [];
       for (const s of raw.pushSubscriptions || []) this.mem.pushSubscriptions.set(s.endpoint, s);
@@ -1051,14 +1130,18 @@ class MatchDatabase {
   }
 
   /* ---- Predictions & Leaderboard ---- */
-  upsertPrediction({ matchId, inningsNumber, overNumber, userId, username, bucket }) {
+  createPrediction({ matchId, matchCycle = 1, inningsNumber, overNumber, userId, username, bucket }) {
+    const cycle = Number.isInteger(Number(matchCycle)) && Number(matchCycle) >= 1 ? Number(matchCycle) : 1;
+    const innNum = Number(inningsNumber);
+    const ovNum = Number(overNumber);
     const now = new Date().toISOString();
-    const id = `${matchId}:${inningsNumber}:${overNumber}:${userId}`;
+    const id = `${matchId}:${cycle}:${innNum}:${ovNum}:${userId}`;
     const record = {
       id,
       match_id: matchId,
-      innings_number: Number(inningsNumber),
-      over_number: Number(overNumber),
+      match_cycle: cycle,
+      innings_number: innNum,
+      over_number: ovNum,
       user_id: userId,
       username,
       bucket,
@@ -1071,33 +1154,72 @@ class MatchDatabase {
     };
 
     if (this.useSqlite) {
-      this.db
+      const existing = this.db
         .prepare(
-          `INSERT INTO predictions (
-            id, match_id, innings_number, over_number, user_id, username, bucket, status, points, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)
-          ON CONFLICT(match_id, innings_number, over_number, user_id) DO UPDATE SET
-            bucket = excluded.bucket,
-            username = excluded.username,
-            created_at = excluded.created_at`
+          `SELECT id FROM predictions
+           WHERE match_id = ? AND match_cycle = ? AND innings_number = ? AND over_number = ? AND user_id = ?`
         )
-        .run(
-          record.id,
-          record.match_id,
-          record.innings_number,
-          record.over_number,
-          record.user_id,
-          record.username,
-          record.bucket,
-          record.created_at
+        .get(matchId, cycle, innNum, ovNum, userId);
+      if (existing) {
+        const err = new Error(
+          `You have already submitted a prediction for innings ${innNum}, over ${ovNum} in this match cycle`
         );
+        err.statusCode = 409;
+        throw err;
+      }
+
+      try {
+        this.db
+          .prepare(
+            `INSERT INTO predictions (
+              id, match_id, match_cycle, innings_number, over_number, user_id, username, bucket, status, points, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`
+          )
+          .run(
+            record.id,
+            record.match_id,
+            record.match_cycle,
+            record.innings_number,
+            record.over_number,
+            record.user_id,
+            record.username,
+            record.bucket,
+            record.created_at
+          );
+      } catch (err) {
+        if (/UNIQUE constraint/i.test(String(err.message))) {
+          const dupErr = new Error(
+            `You have already submitted a prediction for innings ${innNum}, over ${ovNum} in this match cycle`
+          );
+          dupErr.statusCode = 409;
+          throw dupErr;
+        }
+        throw err;
+      }
     } else {
+      for (const p of this.mem.predictions.values()) {
+        if (
+          p.match_id === matchId &&
+          Number(p.match_cycle) === cycle &&
+          Number(p.innings_number) === innNum &&
+          Number(p.over_number) === ovNum &&
+          p.user_id === userId
+        ) {
+          const err = new Error(
+            `You have already submitted a prediction for innings ${innNum}, over ${ovNum} in this match cycle`
+          );
+          err.statusCode = 409;
+          throw err;
+        }
+      }
       this.mem.predictions.set(id, record);
       this.flushJson();
     }
+
     return {
       id: record.id,
       matchId: record.match_id,
+      matchCycle: record.match_cycle,
       inningsNumber: record.innings_number,
       overNumber: record.over_number,
       userId: record.user_id,
@@ -1109,11 +1231,19 @@ class MatchDatabase {
     };
   }
 
-  getPredictions(matchId, { userId = null, inningsNumber = null, overNumber = null } = {}) {
+  upsertPrediction(args) {
+    return this.createPrediction(args);
+  }
+
+  getPredictions(matchId, { matchCycle = null, userId = null, inningsNumber = null, overNumber = null } = {}) {
     let rows = [];
     if (this.useSqlite) {
       let sql = 'SELECT * FROM predictions WHERE match_id = ?';
       const params = [matchId];
+      if (matchCycle !== null) {
+        sql += ' AND match_cycle = ?';
+        params.push(Number(matchCycle));
+      }
       if (userId) {
         sql += ' AND user_id = ?';
         params.push(userId);
@@ -1126,20 +1256,22 @@ class MatchDatabase {
         sql += ' AND over_number = ?';
         params.push(Number(overNumber));
       }
-      sql += ' ORDER BY over_number DESC, created_at DESC';
+      sql += ' ORDER BY match_cycle DESC, over_number DESC, created_at DESC';
       rows = this.db.prepare(sql).all(...params);
     } else {
       rows = Array.from(this.mem.predictions.values())
         .filter((p) => p.match_id === matchId)
+        .filter((p) => matchCycle === null || Number(p.match_cycle) === Number(matchCycle))
         .filter((p) => !userId || p.user_id === userId)
         .filter((p) => inningsNumber === null || p.innings_number === Number(inningsNumber))
         .filter((p) => overNumber === null || p.over_number === Number(overNumber))
-        .sort((a, b) => b.over_number - a.over_number);
+        .sort((a, b) => Number(b.match_cycle) - Number(a.match_cycle) || b.over_number - a.over_number);
     }
 
     return rows.map((r) => ({
       id: r.id,
       matchId: r.match_id,
+      matchCycle: Number(r.match_cycle ?? 0),
       inningsNumber: r.innings_number,
       overNumber: r.over_number,
       userId: r.user_id,
@@ -1154,8 +1286,11 @@ class MatchDatabase {
     }));
   }
 
-  getPredictionDistribution(matchId, inningsNumber, overNumber) {
-    const preds = this.getPredictions(matchId, { inningsNumber, overNumber });
+  getPredictionDistribution(matchId, matchCycle, inningsNumber, overNumber) {
+    if (overNumber === null || overNumber === undefined) {
+      return { '0-5': 0, '6-10': 0, '11+': 0, total: 0 };
+    }
+    const preds = this.getPredictions(matchId, { matchCycle, inningsNumber, overNumber });
     const dist = { '0-5': 0, '6-10': 0, '11+': 0, total: preds.length };
     for (const p of preds) {
       if (dist[p.bucket] !== undefined) dist[p.bucket] += 1;
@@ -1163,8 +1298,9 @@ class MatchDatabase {
     return dist;
   }
 
-  scoreOverPredictions(matchId, inningsNumber, overNumber, actualRuns) {
-    const pending = this.getPredictions(matchId, { inningsNumber, overNumber }).filter(
+  scoreOverPredictions(matchId, matchCycle, inningsNumber, overNumber, actualRuns) {
+    const cycle = Number.isInteger(Number(matchCycle)) && Number(matchCycle) >= 1 ? Number(matchCycle) : 1;
+    const pending = this.getPredictions(matchId, { matchCycle: cycle, inningsNumber, overNumber }).filter(
       (p) => p.status === 'pending'
     );
     if (pending.length === 0) return [];
@@ -1176,7 +1312,7 @@ class MatchDatabase {
       const updatePred = this.db.prepare(`
         UPDATE predictions
         SET status = 'scored', actual_runs = ?, actual_bucket = ?, points = ?, scored_at = ?
-        WHERE id = ?
+        WHERE id = ? AND match_cycle = ? AND status = 'pending'
       `);
       const upsertLb = this.db.prepare(`
         INSERT INTO leaderboard (
@@ -1196,7 +1332,9 @@ class MatchDatabase {
       try {
         for (const p of pending) {
           const { actualBucket, points, outcome } = cricket.scorePrediction(p.bucket, actualRuns);
-          updatePred.run(actualRuns, actualBucket, points, now, p.id);
+          const info = updatePred.run(actualRuns, actualBucket, points, now, p.id, cycle);
+          // Only increment leaderboard if this transaction transitioned pending -> scored
+          if (Number(info.changes || 0) !== 1) continue;
           upsertLb.run(
             matchId,
             p.userId,
@@ -1226,15 +1364,14 @@ class MatchDatabase {
     }
 
     for (const p of pending) {
-      const { actualBucket, points, outcome } = cricket.scorePrediction(p.bucket, actualRuns);
       const raw = this.mem.predictions.get(p.id);
-      if (raw) {
-        raw.status = 'scored';
-        raw.actual_runs = actualRuns;
-        raw.actual_bucket = actualBucket;
-        raw.points = points;
-        raw.scored_at = now;
-      }
+      if (!raw || Number(raw.match_cycle) !== cycle || raw.status !== 'pending') continue;
+      const { actualBucket, points, outcome } = cricket.scorePrediction(p.bucket, actualRuns);
+      raw.status = 'scored';
+      raw.actual_runs = actualRuns;
+      raw.actual_bucket = actualBucket;
+      raw.points = points;
+      raw.scored_at = now;
       const lbKey = `${matchId}:${p.userId}`;
       const existing = this.mem.leaderboard.get(lbKey) || {
         match_id: matchId,

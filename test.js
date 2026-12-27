@@ -644,3 +644,252 @@ test('6. AI quota optimization: batching (6->1), caching, priority reserve, 429 
     ai.stop();
   }
 });
+
+test('7. Bug 1 & Bug 2 regressions: match_cycle uniqueness, duplicate rejection, no double-score, wide/no-ball locking, innings/final over, & SQLite migration', async () => {
+  const { MatchDatabase } = require('./database');
+  const { DatabaseSync } = require('node:sqlite');
+
+  // --- Part A: cricket.js opening wide/no-ball locking, swap_strike, final over, & innings transition ---
+  const m1 = cricket.createMatch({
+    id: 'lock-wide',
+    format: 'T10',
+    oversPerInnings: 2,
+    teamA: { name: 'Alpha', shortName: 'ALP', players: ['A1', 'A2', 'A3'] },
+    teamB: { name: 'Beta', shortName: 'BET', players: ['B1', 'B2', 'B3'] }
+  });
+  // Non-delivery swap_strike must NOT lock over 1
+  cricket.swapStrike(m1);
+  assert.equal(cricket.isOverLocked(m1, 1), false);
+  assert.equal(cricket.getNextPredictableOver(m1), 1);
+
+  // First-delivery wide locks over 1 and advances suggestion to over 2
+  cricket.recordBall(m1, { runs: 0, extraType: 'wide' });
+  assert.equal(cricket.isOverLocked(m1, 1), true);
+  assert.equal(cricket.getNextPredictableOver(m1), 2);
+
+  // Complete over 1 -> over 2 is now open (still 0 balls in over 2)
+  for (let i = 0; i < 6; i += 1) cricket.recordBall(m1, { runs: 1 });
+  assert.equal(cricket.isOverLocked(m1, 2), false);
+  assert.equal(cricket.getNextPredictableOver(m1), 2);
+
+  // Opening wide in over 2 (final over) locks over 2 and returns null (never suggests nonexistent over 3)
+  cricket.recordBall(m1, { runs: 0, extraType: 'wide' });
+  assert.equal(cricket.isOverLocked(m1, 2), true);
+  assert.equal(cricket.getNextPredictableOver(m1), null);
+
+  // Complete over 2 -> innings_break returns null
+  for (let i = 0; i < 6; i += 1) cricket.recordBall(m1, { runs: 0 });
+  assert.equal(m1.status, 'innings_break');
+  assert.equal(cricket.getNextPredictableOver(m1), null);
+
+  // Start innings 2 -> over 1 is open again
+  cricket.startNextInnings(m1);
+  assert.equal(cricket.isOverLocked(m1, 1), false);
+  assert.equal(cricket.getNextPredictableOver(m1), 1);
+
+  // Opening no-ball in innings 2 over 1 locks over 1 and advances suggestion to over 2
+  cricket.recordBall(m1, { runs: 0, extraType: 'noBall' });
+  assert.equal(cricket.isOverLocked(m1, 1), true);
+  assert.equal(cricket.getNextPredictableOver(m1), 2);
+
+  // Complete innings 2 over 1 -> opening no-ball in later over (over 2, final) locks it and returns null
+  for (let i = 0; i < 6; i += 1) cricket.recordBall(m1, { runs: 0 });
+  assert.equal(cricket.getNextPredictableOver(m1), 2);
+  cricket.recordBall(m1, { runs: 0, extraType: 'noBall' });
+  assert.equal(cricket.isOverLocked(m1, 2), true);
+  assert.equal(cricket.getNextPredictableOver(m1), null);
+
+  // --- Part B: Legacy SQLite migration & idempotency ---
+  const migPath = makeTempDbPath('pred-mig');
+  try {
+    const rawDb = new DatabaseSync(migPath);
+    rawDb.exec(`
+      CREATE TABLE predictions (
+        id TEXT PRIMARY KEY,
+        match_id TEXT NOT NULL,
+        innings_number INTEGER NOT NULL,
+        over_number INTEGER NOT NULL,
+        user_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        bucket TEXT NOT NULL CHECK(bucket IN ('0-5', '6-10', '11+')),
+        status TEXT NOT NULL DEFAULT 'pending',
+        actual_runs INTEGER,
+        actual_bucket TEXT,
+        points INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        scored_at TEXT,
+        UNIQUE(match_id, innings_number, over_number, user_id)
+      );
+      INSERT INTO predictions VALUES (
+        'legacy-1', 'demo', 1, 2, 'u-legacy', 'LegacyFan', '6-10', 'scored', 8, '6-10', 10,
+        '2026-01-01T00:00:00.000Z', '2026-01-01T00:05:00.000Z'
+      );
+      CREATE TABLE leaderboard (
+        match_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        total_points INTEGER NOT NULL DEFAULT 0,
+        exact_hits INTEGER NOT NULL DEFAULT 0,
+        close_hits INTEGER NOT NULL DEFAULT 0,
+        misses INTEGER NOT NULL DEFAULT 0,
+        predictions_count INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (match_id, user_id)
+      );
+      INSERT INTO leaderboard VALUES ('demo', 'u-legacy', 'LegacyFan', 10, 1, 0, 0, 1, '2026-01-01T00:05:00.000Z');
+    `);
+    rawDb.close();
+
+    // First init runs migration
+    const db1 = new MatchDatabase({ dbPath: migPath });
+    db1.init({ seed: false });
+    const migratedRows = db1.getPredictions('demo');
+    assert.equal(migratedRows.length, 1);
+    assert.equal(migratedRows[0].matchCycle, 0, 'Historical legacy predictions must migrate conservatively to match_cycle=0');
+    assert.equal(migratedRows[0].points, 10);
+    assert.equal(db1.getLeaderboard('demo')[0].totalPoints, 10, 'Historical leaderboard points must remain intact');
+
+    // Second init (idempotent repeated migration) must lose zero data
+    db1.close();
+    const db2 = new MatchDatabase({ dbPath: migPath });
+    db2.init({ seed: false });
+    assert.equal(db2.getPredictions('demo').length, 1);
+    assert.equal(db2.getLeaderboard('demo')[0].totalPoints, 10);
+    // Scoring cycle 1 over 2 must NOT touch legacy match_cycle=0 row
+    assert.equal(db2.scoreOverPredictions('demo', 1, 1, 2, 12).length, 0);
+    db2.close();
+  } finally {
+    cleanupDb(migPath);
+  }
+
+  // --- Part C: End-to-end API: duplicate rejection (409), multi-cycle isolation, exact-once scoring, persistence across restart ---
+  const apiDbPath = makeTempDbPath('pred-cycles');
+  const prevEmail = process.env.ADMIN_EMAIL;
+  const prevPass = process.env.ADMIN_PASSWORD;
+  process.env.ADMIN_EMAIL = 'cycle-admin@example.com';
+  process.env.ADMIN_PASSWORD = 'StrongCyclePassword!99';
+
+  const startApp = async () => {
+    const app = createAppServer({ dbPath: apiDbPath, autoSimIntervalMs: 0, jwtSecret: 'cycle-secret-0123456789' });
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const { port } = app.server.address();
+    return { app, baseUrl: `http://127.0.0.1:${port}` };
+  };
+
+  try {
+    let { app, baseUrl } = await startApp();
+    const fanRes = await fetch(`${baseUrl}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'cyclefan@example.com', password: 'SecurePass123!', name: 'CycleFan' })
+    });
+    const fanToken = (await fanRes.json()).token;
+    const adminRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'cycle-admin@example.com', password: 'StrongCyclePassword!99' })
+    });
+    const adminToken = (await adminRes.json()).token;
+
+    // Reset demo to fresh cycle 1 over 1 with 0 balls for clean testing
+    const fresh1 = cricket.createMatch({
+      id: 'demo',
+      format: 'T10',
+      oversPerInnings: 2,
+      teamA: { name: 'India', shortName: 'IND', players: ['A1', 'A2', 'A3'] },
+      teamB: { name: 'Australia', shortName: 'AUS', players: ['B1', 'B2', 'B3'] }
+    });
+    fresh1.cycle = 1;
+    app.db.saveMatch(fresh1, { assignSeq: false });
+
+    // Cycle 1: submit prediction for innings 1 over 1 -> 201 pending
+    const p1 = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 1, bucket: '6-10' })
+    });
+    assert.equal(p1.status, 201);
+    const p1Body = await p1.json();
+    assert.equal(p1Body.prediction.matchCycle, 1);
+    assert.equal(p1Body.prediction.status, 'pending');
+
+    // Duplicate prediction within same cycle -> HTTP 409 (no silent overwrite!)
+    const dup = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 1, bucket: '0-5' })
+    });
+    assert.equal(dup.status, 409, 'Duplicate prediction in same cycle must be rejected with 409');
+
+    // Verify opening wide locks over 1 and API returns nextOpenOver=2
+    await fetch(`${baseUrl}/api/matches/demo/ball`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ runs: 0, extraType: 'wide' })
+    });
+    const predAfterWide = await (await fetch(`${baseUrl}/api/matches/demo/predictions`)).json();
+    assert.equal(predAfterWide.nextOpenOver, 2, 'Opening wide must advance nextOpenOver to 2');
+
+    // Complete over 1 with 7 more runs (total 8 -> bucket '6-10' => +10 pts)
+    for (const runs of [1, 1, 1, 2, 1, 1]) {
+      await fetch(`${baseUrl}/api/matches/demo/ball`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ runs })
+      });
+    }
+    assert.equal(app.db.getLeaderboard('demo')[0].totalPoints, 10);
+    // Double scoring guard: calling scoreOverPredictions again must award 0 additional points
+    assert.equal(app.db.scoreOverPredictions('demo', 1, 1, 1, 8).length, 0);
+    assert.equal(app.db.getLeaderboard('demo')[0].totalPoints, 10);
+
+    // Advance to Cycle 2 on match_id="demo"
+    const fresh2 = cricket.createMatch({
+      id: 'demo',
+      format: 'T10',
+      oversPerInnings: 2,
+      teamA: { name: 'India', shortName: 'IND', players: ['A1', 'A2', 'A3'] },
+      teamB: { name: 'Australia', shortName: 'AUS', players: ['B1', 'B2', 'B3'] }
+    });
+    fresh2.cycle = 2;
+    app.db.saveMatch(fresh2, { assignSeq: false });
+
+    // Same user can predict SAME innings 1, over 1 in Cycle 2 with status='pending'!
+    const p2 = await fetch(`${baseUrl}/api/matches/demo/predictions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${fanToken}` },
+      body: JSON.stringify({ innings: 1, over: 1, bucket: '0-5' })
+    });
+    assert.equal(p2.status, 201);
+    const p2Body = await p2.json();
+    assert.equal(p2Body.prediction.matchCycle, 2);
+    assert.equal(p2Body.prediction.status, 'pending');
+
+    // Score Cycle 2 over 1 (3 runs -> '0-5' => +10 pts, cumulative total 20; Cycle 1 row unchanged)
+    for (const runs of [1, 0, 1, 0, 1, 0]) {
+      await fetch(`${baseUrl}/api/matches/demo/ball`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ runs })
+      });
+    }
+    assert.equal(app.db.getLeaderboard('demo')[0].totalPoints, 20);
+    const allPreds = app.db.getPredictions('demo');
+    assert.equal(allPreds.length, 2);
+    assert.equal(allPreds.find((x) => x.matchCycle === 1).points, 10);
+    assert.equal(allPreds.find((x) => x.matchCycle === 2).points, 10);
+
+    // Restart server & verify persistence across restart
+    await app.close();
+    ({ app, baseUrl } = await startApp());
+    assert.equal(app.db.getLeaderboard('demo')[0].totalPoints, 20);
+    assert.equal(app.db.getPredictions('demo').length, 2);
+    await app.close();
+  } finally {
+    cleanupDb(apiDbPath);
+    if (prevEmail === undefined) delete process.env.ADMIN_EMAIL;
+    else process.env.ADMIN_EMAIL = prevEmail;
+    if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = prevPass;
+  }
+});

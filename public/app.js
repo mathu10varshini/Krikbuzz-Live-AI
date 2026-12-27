@@ -366,7 +366,12 @@
     }
 
     if (event === 'prediction_update' && data.matchId === state.activeMatchId) {
-      if (state.predictions && state.predictions.nextOpenOver === data.overNumber) {
+      if (
+        state.predictions &&
+        state.predictions.nextOpenOver === data.overNumber &&
+        state.predictions.inningsNumber === data.inningsNumber &&
+        (data.matchCycle === undefined || state.predictions.matchCycle === data.matchCycle)
+      ) {
         state.predictions.distribution = data.distribution;
         renderPredictions();
       }
@@ -440,6 +445,8 @@
       renderActiveMatch();
       if (event === 'match_reset') {
         showToast(`Demo cycle #${data.cycle || ''} started!`);
+        loadPredictions();
+      } else if (event === 'innings_started') {
         loadPredictions();
       }
       if (state.activeTab === 'predict') loadPredictions();
@@ -769,11 +776,14 @@
   function renderPredictions() {
     const p = state.predictions;
     if (!p) return;
-    $('predOverBadge').textContent = `Over ${p.nextOpenOver} (Inn ${p.inningsNumber})`;
-    $('predLockNote').textContent = p.isNextOverLocked
-      ? `Predictions for Over ${p.nextOpenOver} are locked.`
+    const hasOpenOver = p.nextOpenOver !== null && p.nextOpenOver !== undefined && !p.isNextOverLocked;
+    $('predOverBadge').textContent = hasOpenOver
+      ? `Over ${p.nextOpenOver} (Inn ${p.inningsNumber})`
+      : 'Predictions Closed';
+    $('predLockNote').textContent = !hasOpenOver
+      ? 'No upcoming overs are currently open for predictions.'
       : state.user
-        ? `Open for predictions! Pick runs for Over ${p.nextOpenOver} before its first ball.`
+        ? `Open for predictions! Pick runs for Over ${p.nextOpenOver} before its first delivery.`
         : `Sign in as a fan or admin to submit your prediction for Over ${p.nextOpenOver}.`;
 
     const dist = p.distribution || { '0-5': 0, '6-10': 0, '11+': 0 };
@@ -781,8 +791,16 @@
     $('dist-6-10').textContent = `${dist['6-10'] || 0} picks`;
     $('dist-11+').textContent = `${dist['11+'] || 0} picks`;
 
-    const myActive = (p.myPredictions || []).find((x) => x.overNumber === p.nextOpenOver);
+    const myActive = hasOpenOver
+      ? (p.myPredictions || []).find(
+          (x) =>
+            x.overNumber === p.nextOpenOver &&
+            x.inningsNumber === p.inningsNumber &&
+            (p.matchCycle === undefined || x.matchCycle === p.matchCycle)
+        )
+      : null;
     document.querySelectorAll('.bucket-btn').forEach((btn) => {
+      btn.disabled = !hasOpenOver || Boolean(myActive);
       btn.classList.toggle('selected', Boolean(myActive && myActive.bucket === btn.dataset.bucket));
     });
 
@@ -790,7 +808,7 @@
     $('myPredictionsList').innerHTML = list.length
       ? list
           .map(
-            (x) => `<div class="ai-qa"><strong>Over ${x.overNumber} (Inn ${x.inningsNumber}):</strong> Picked <code>${escapeHtml(x.bucket)}</code> — ${
+            (x) => `<div class="ai-qa"><strong>Cycle #${x.matchCycle ?? 0} • Inn ${x.inningsNumber} Over ${x.overNumber}:</strong> Picked <code>${escapeHtml(x.bucket)}</code> — ${
               x.status === 'scored'
                 ? `Actual <strong>${x.actualRuns}</strong> (${x.actualBucket}) • <strong>+${x.points} pts</strong>`
                 : '<em>Pending</em>'
@@ -1200,8 +1218,12 @@
           return;
         }
         try {
-          const innings = state.predictions?.inningsNumber || (state.activeMatch?.currentInnings || 0) + 1;
-          const over = state.predictions?.nextOpenOver || 1;
+          if (!state.predictions || state.predictions.nextOpenOver === null || state.predictions.isNextOverLocked) {
+            showToast('No upcoming over is currently open for predictions', true);
+            return;
+          }
+          const innings = state.predictions.inningsNumber;
+          const over = state.predictions.nextOpenOver;
           const res = await api(`/api/matches/${encodeURIComponent(state.activeMatchId)}/predictions`, {
             method: 'POST',
             body: JSON.stringify({ innings, over, bucket: btn.dataset.bucket })

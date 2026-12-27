@@ -47,27 +47,45 @@ function scorePrediction(predictedBucket, actualRuns) {
   return { actualBucket, points: 0, outcome: 'miss' };
 }
 
-function getNextPredictableOver(match) {
-  const inn = match.innings[match.currentInnings];
-  if (!inn) return 1;
-  // Once any legal ball of over N has been bowled, over N is locked.
-  // Next open over is ceil/floor: legalBalls=0 -> over 1 is open; legalBalls=1..6 -> over 2 is open.
-  if (inn.legalBalls === 0) return 1;
-  return Math.floor((inn.legalBalls - 1) / 6) + 2;
+function hasDeliveryInOver(innings, overNumber) {
+  if (!innings) return false;
+  // Ignore non-delivery events such as swap_strike
+  return (innings.balls || []).some(
+    (b) => b && b.type !== 'swap_strike' && (Number(b.over) || 0) + 1 === overNumber
+  );
 }
 
 function isOverLocked(match, overNumber) {
   const target = Number(overNumber);
   if (!Number.isInteger(target) || target < 1) return true;
-  if (match.status === 'completed') return true;
+  if (!match || match.status === 'completed' || match.status === 'innings_break') return true;
   const inn = match.innings[match.currentInnings];
-  if (!inn) return true;
-  // Over 1 locks once its first ball is recorded; over N locks once legalBalls > (N-1)*6.
-  const firstBallAlreadyBowled = inn.legalBalls > (target - 1) * 6;
-  const hasBallInOver = inn.balls.some(
-    (b) => b.type !== 'swap_strike' && (b.over || 0) + 1 === target
-  );
-  return firstBallAlreadyBowled || hasBallInOver || target > match.oversPerInnings;
+  if (!inn || inn.isCompleted) return true;
+  if (target > match.oversPerInnings) return true;
+  // Lock once any legal ball exceeds prior overs OR any delivery (incl. wide/no-ball) exists in this over
+  if ((inn.legalBalls || 0) > (target - 1) * 6) return true;
+  return hasDeliveryInOver(inn, target);
+}
+
+function getNextPredictableOver(match) {
+  if (!match || match.status === 'completed' || match.status === 'innings_break') return null;
+  const inn = match.innings[match.currentInnings];
+  if (!inn || inn.isCompleted) return null;
+
+  const completedOvers = Math.floor((inn.legalBalls || 0) / 6);
+  let candidate = completedOvers + 1;
+
+  // Advance past any over that already has a delivery (including opening wides/no-balls)
+  while (candidate <= match.oversPerInnings && isOverLocked(match, candidate)) {
+    candidate += 1;
+  }
+
+  return candidate <= match.oversPerInnings ? candidate : null;
+}
+
+function getMatchCycle(match) {
+  const c = Number(match?.cycle);
+  return Number.isInteger(c) && c >= 1 ? c : 1;
 }
 
 function formatOvers(legalBalls) {
@@ -1115,8 +1133,10 @@ module.exports = {
   PREDICTION_BUCKETS,
   getOverBucket,
   scorePrediction,
+  hasDeliveryInOver,
   getNextPredictableOver,
   isOverLocked,
+  getMatchCycle,
   formatOvers,
   calcRunRate,
   getFormatConfig,
